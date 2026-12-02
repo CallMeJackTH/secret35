@@ -9,7 +9,7 @@
 <section class="panel"><h2>CASE EDITOR</h2><p class="small">แก้โจทย์ คำตอบ คำใบ้ และคำอธิบายของแต่ละด่านได้ โดยคำตอบจะไม่ถูกส่งไปยังหน้าเกม</p><div id="cases"></div></section>
 <button id="logout" class="red">ออกจากระบบ</button></div></div>
 <script>
-const API="https://apjoutzwhwyqcjnodezv.supabase.co/functions/v1/api",ANON="sb_publishable_MgA3mDDctCzp7qv7tf9TFA_QY7ZY8QQ";const $=id=>document.getElementById(id);let token=sessionStorage.s35_admin||"",overview=null;
+const API="https://apjoutzwhwyqcjnodezv.supabase.co/functions/v1/api",ANON="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFwam91dHp3aHd5cWNqbm9kZXp2Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5MDQ5MjYsImV4cCI6MjExMTQ4MDkyNn0.E7WE4q6V1YYz8_FgmBkXrUWwBvxsLTXsbN29E-vU5x0";const $=id=>document.getElementById(id);let token=sessionStorage.s35_admin||"",overview=null;
 async function call(route,{method="GET",body=null}={}){const h={apikey:ANON,Authorization:"Bearer "+ANON};if(token)h["x-admin-jwt"]=token;if(body!==null)h["Content-Type"]="application/json";const r=await fetch(API+"/"+route,{method,headers:h,body:body===null?undefined:JSON.stringify(body)});return{ok:r.ok,status:r.status,data:await r.json().catch(()=>({}))}}
 function msg(id,text){$(id).textContent=text}
 function elem(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
