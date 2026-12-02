@@ -26,9 +26,8 @@ async function setting(key: string) {
   return data?.value ?? null;
 }
 async function hmacKey() {
-  const config = await setting("secret35_admin_jwt_secret");
-  const secret = String(config?.secret ?? "");
-  if (secret.length < 32) throw new Error("Admin token secret is not configured");
+  const secret = Deno.env.get("ADMIN_JWT_SECRET") ?? "";
+  if (secret.length < 32) throw new Error("ADMIN_JWT_SECRET must contain at least 32 characters");
   return crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
 }
 async function issueAdminToken() {
@@ -57,8 +56,7 @@ async function sameSecret(a: string, b: string) {
   return diff === 0;
 }
 async function claimAesKey() {
-  const config = await setting("secret35_admin_jwt_secret");
-  const secret = String(config?.secret ?? "");
+  const secret = Deno.env.get("ADMIN_JWT_SECRET") ?? "";
   const raw = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret + ":SECRET35:CLAIM-CODE:v1"));
   return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
@@ -112,10 +110,11 @@ Deno.serve(async (req: Request) => {
     if (route === "admin-login" && req.method === "POST") {
       const config = await setting("secret35_admin_password");
       const password = String(body.password ?? "");
-      if (!config?.salt || !config?.hash || password.length > 256 ||
-          !(await sameSecret(await sha256(config.salt + ":" + password), config.hash))) {
-        return out({ error: "invalid_credentials" }, 401);
-      }
+      const initialPassword = Deno.env.get("ADMIN_PASSWORD") ?? "";
+      const valid = config?.salt && config?.hash
+        ? await sameSecret(await sha256(config.salt + ":" + password), config.hash)
+        : initialPassword.length >= 12 && password.length <= 256 && await sameSecret(password, initialPassword);
+      if (!valid) return out({ error: "invalid_credentials" }, 401);
       return out({ token: await issueAdminToken(), expiresIn: 28800 });
     }
 
