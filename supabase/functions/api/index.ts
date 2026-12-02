@@ -1,134 +1,305 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { answerMatches, canAttempt, claimCodeValid, newPlayerCode, randomToken, sha256 } from "../_shared/logic.js";
+import { answerMatches, canAttempt, newPlayerCode, randomToken, sha256 } from "../_shared/logic.js";
 
-const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
+const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const db = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false } });
+const origin = Deno.env.get("ALLOWED_ORIGIN") ?? "*";
 const cors = {
-  "Access-Control-Allow-Origin": Deno.env.get("ALLOWED_ORIGIN") ?? "*",
-  "Access-Control-Allow-Headers": "authorization, apikey, content-type",
+  "Access-Control-Allow-Origin": origin,
+  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-player-token, x-admin-jwt",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Max-Age": "86400",
+  "Vary": "Origin",
 };
-const out = (b: unknown, s = 200) =>
-  new Response(JSON.stringify(b), { status: s, headers: { ...cors, "Content-Type": "application/json" } });
+const out = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json; charset=utf-8" } });
+const jsonBody = async (req: Request) => await req.json().catch(() => ({}));
+const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+const unb64 = (value: string) => Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
+const b64url = (bytes: Uint8Array) => b64(bytes).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+const unb64url = (value: string) => unb64(value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - value.length % 4) % 4));
 
-// Player token travels in x-player-token so the Authorization header can carry the Supabase anon key.
-async function playerFrom(req: Request) {
-  const t = req.headers.get("x-player-token") ?? "";
-  if (!t) return null;
-  const { data } = await db.from("player_sessions").select("player_id,expires_at")
-    .eq("token_hash", await sha256(t)).maybeSingle();
-  if (!data || new Date(data.expires_at) < new Date()) return null;
-  const { data: p } = await db.from("players").select("id,status").eq("id", data.player_id).maybeSingle();
-  if (!p || ["banned", "disabled"].includes(p.status)) return null;
-  await db.from("players").update({ last_active_at: new Date().toISOString() }).eq("id", p.id);
-  return p;
+async function hmacKey() {
+  const secret = Deno.env.get("ADMIN_JWT_SECRET") ?? "";
+  if (secret.length < 32) throw new Error("ADMIN_JWT_SECRET must contain at least 32 characters");
+  return crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+}
+async function issueAdminToken() {
+  const header = b64url(new TextEncoder().encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
+  const payload = b64url(new TextEncoder().encode(JSON.stringify({ sub: "secret35-admin", role: "admin", exp: Math.floor(Date.now() / 1000) + 8 * 60 * 60 })));
+  const input = `${header}.${payload}`;
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(), new TextEncoder().encode(input)));
+  return `${input}.${b64url(signature)}`;
 }
 async function adminFrom(req: Request) {
-  const jwt = req.headers.get("x-admin-jwt") ?? "";
-  const { data } = await db.auth.getUser(jwt);
-  if (!data?.user) return null;
-  const { data: a } = await db.from("admin_users").select("role").eq("user_id", data.user.id).maybeSingle();
-  return a ? { id: data.user.id, role: a.role } : null;
+  try {
+    const token = req.headers.get("x-admin-jwt") ?? "";
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    const input = `${parts[0]}.${parts[1]}`;
+    const valid = await crypto.subtle.verify("HMAC", await hmacKey(), unb64url(parts[2]), new TextEncoder().encode(input));
+    if (!valid) return false;
+    const payload = JSON.parse(new TextDecoder().decode(unb64url(parts[1])));
+    return payload.role === "admin" && payload.sub === "secret35-admin" && payload.exp > Math.floor(Date.now() / 1000);
+  } catch { return false; }
+}
+async function sameSecret(a: string, b: string) {
+  const [x, y] = await Promise.all([sha256(a), sha256(b)]);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return diff === 0;
+}
+async function claimAesKey() {
+  const secret = Deno.env.get("ADMIN_JWT_SECRET") ?? "";
+  const raw = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret + ":SECRET35:CLAIM-CODE:v1"));
+  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+async function encryptClaimCode(code: string) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await claimAesKey(), new TextEncoder().encode(code));
+  return { code_ciphertext: b64(new Uint8Array(encrypted)), code_iv: b64(iv) };
+}
+async function decryptClaimCode(ciphertext: string, iv: string) {
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(iv) }, await claimAesKey(), unb64(ciphertext));
+  return new TextDecoder().decode(plain);
+}
+async function playerFrom(req: Request) {
+  const token = req.headers.get("x-player-token") ?? "";
+  if (!token) return null;
+  const { data: session } = await db.from("player_sessions").select("player_id,expires_at")
+    .eq("token_hash", await sha256(token)).maybeSingle();
+  if (!session || new Date(session.expires_at).getTime() <= Date.now()) return null;
+  const { data: player } = await db.from("players").select("id,player_id,nickname,status")
+    .eq("id", session.player_id).maybeSingle();
+  if (!player || player.status !== "active") return null;
+  await db.from("players").update({ last_active_at: new Date().toISOString() }).eq("id", player.id);
+  return player;
+}
+type Challenge = { id: string; challenge_number: number; category: string; title: string; difficulty: string; question: string };
+async function allChallenges(): Promise<Challenge[]> {
+  const { data, error } = await db.from("challenges")
+    .select("id,challenge_number,category,title,difficulty,question")
+    .eq("active", true).order("challenge_number");
+  if (error) throw error;
+  return (data ?? []) as Challenge[];
+}
+async function completedIds(playerId: string) {
+  const { data, error } = await db.from("player_progress").select("challenge_id")
+    .eq("player_id", playerId).eq("status", "completed").not("completed_at", "is", null);
+  if (error) throw error;
+  return new Set((data ?? []).map((row) => row.challenge_id as string));
+}
+async function logAdmin(action: string, metadata: Record<string, unknown> = {}) {
+  await db.from("admin_logs").insert({ action, metadata });
 }
 
-type Ch = { id: string; challenge_number: number; category: string; title: string; question: string };
-const allChallenges = async (): Promise<Ch[]> =>
-  ((await db.from("challenges").select("id,challenge_number,category,title,question")
-    .eq("active", true).order("challenge_number")).data ?? []) as Ch[];
-const completedIds = async (pid: string) =>
-  new Set(((await db.from("player_progress").select("challenge_id").eq("player_id", pid)
-    .not("completed_at", "is", null)).data ?? []).map((r) => r.challenge_id as string));
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+  const route = new URL(req.url).pathname.split("/").filter(Boolean).pop() ?? "";
+  const body = req.method === "POST" ? await jsonBody(req) : {};
 
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response(null, { headers: cors });
-  const route = new URL(req.url).pathname.split("/").pop();
-  const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+  try {
+    if (route === "health") return out({ ok: true, service: "SECRET35 API" });
 
-  if (route === "player-create") {
-    const nickname = String(body.nickname ?? "").trim().slice(0, 24).replace(/[<>&"'`]/g, "");
-    let p = null;
-    for (let i = 0; i < 3 && !p; i++) { // retry on the rare Player ID collision
-      const r = await db.from("players").insert({ player_id: newPlayerCode(), nickname: nickname || null })
-        .select("id,player_id").single();
-      p = r.data;
+    if (route === "admin-login" && req.method === "POST") {
+      const expected = Deno.env.get("ADMIN_PASSWORD") ?? "";
+      if (expected.length < 12) return out({ error: "admin_not_configured" }, 503);
+      const password = String(body.password ?? "");
+      if (password.length > 256 || !(await sameSecret(password, expected))) return out({ error: "invalid_credentials" }, 401);
+      return out({ token: await issueAdminToken(), expiresIn: 28800 });
     }
-    if (!p) return out({ error: "create_failed" }, 500);
-    const token = randomToken();
-    await db.from("player_sessions").insert({
-      player_id: p.id, token_hash: await sha256(token),
-      expires_at: new Date(Date.now() + 30 * 864e5).toISOString(),
-    });
-    return out({ playerId: p.player_id, token }); // token returned once; only its hash is stored
-  }
 
-  if (route === "claim-code") { // admin only
-    const admin = await adminFrom(req);
-    if (!admin) return out({ error: "forbidden" }, 403);
-    if (req.method === "GET") {
-      const { data } = await db.from("claim_code_config").select("enabled,expires_at,updated_at,code_hash").eq("id", 1).single();
-      return out({ enabled: data.enabled, expiresAt: data.expires_at, updatedAt: data.updated_at, isSet: !!data.code_hash });
+    if (route === "player-create" && req.method === "POST") {
+      const nickname = String(body.nickname ?? "นักสืบ").trim().slice(0, 24).replace(/[<>&"'\`]/g, "") || "นักสืบ";
+      let player: { id: string; player_id: string } | null = null;
+      for (let attempt = 0; attempt < 5 && !player; attempt++) {
+        const result = await db.from("players").insert({ player_id: newPlayerCode(), nickname })
+          .select("id,player_id").single();
+        if (!result.error) player = result.data;
+      }
+      if (!player) return out({ error: "player_create_failed" }, 500);
+      const token = randomToken();
+      const { error } = await db.from("player_sessions").insert({
+        player_id: player.id, token_hash: await sha256(token),
+        expires_at: new Date(Date.now() + 30 * 86400000).toISOString(),
+      });
+      if (error) return out({ error: "session_create_failed" }, 500);
+      return out({ playerId: player.player_id, nickname, token });
     }
-    const patch: Record<string, unknown> = { updated_at: new Date().toISOString(), updated_by: admin.id };
-    if (body.code !== undefined) {
-      if (!claimCodeValid(body.code)) return out({ error: "code_must_be_8_to_64_chars" }, 400);
-      const salt = randomToken(16);
-      patch.salt = salt; patch.code_hash = await sha256(`${salt}:${body.code}`);
+
+    if (route === "claim-code" && req.method === "POST") {
+      const player = await playerFrom(req);
+      if (!player) return out({ error: "unauthorized" }, 401);
+      const challenges = await allChallenges();
+      const done = await completedIds(player.id);
+      if (challenges.length !== 15 || challenges.some((challenge) => !done.has(challenge.id))) {
+        return out({ error: "all_15_challenges_required" }, 403);
+      }
+      const { data: config } = await db.from("claim_code_config").select("enabled,expires_at,code_ciphertext,code_iv")
+        .eq("id", 1).maybeSingle();
+      if (!config?.enabled || !config.code_ciphertext || !config.code_iv) return out({ error: "claim_code_unavailable" }, 403);
+      if (config.expires_at && new Date(config.expires_at).getTime() <= Date.now()) return out({ error: "claim_code_expired" }, 403);
+      const code = await decryptClaimCode(config.code_ciphertext, config.code_iv);
+      const { data: existing } = await db.from("secret_rewards").select("id").eq("player_id", player.id).maybeSingle();
+      if (existing) {
+        await db.from("secret_rewards").update({ claimed: true, claimed_at: new Date().toISOString() }).eq("id", existing.id);
+      } else {
+        await db.from("secret_rewards").insert({ player_id: player.id, code_hash: await sha256(code), claimed: true, claimed_at: new Date().toISOString() });
+      }
+      return out({ ok: true, code, message: "คุณไขคดี SECRET35 สำเร็จแล้ว" });
     }
-    if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
-    if (body.expiresAt !== undefined) {
-      const d = body.expiresAt ? new Date(body.expiresAt) : null;
-      if (d && isNaN(+d)) return out({ error: "bad_date" }, 400);
-      patch.expires_at = d ? d.toISOString() : null;
+
+    if (route.startsWith("admin-")) {
+      if (!(await adminFrom(req))) return out({ error: "admin_unauthorized" }, 401);
+
+      if (route === "admin-overview" && req.method === "GET") {
+        const [players, completed, challenges, config, recent] = await Promise.all([
+          db.from("players").select("id", { count: "exact", head: true }),
+          db.from("player_progress").select("id", { count: "exact", head: true }).eq("status", "completed"),
+          allChallenges(),
+          db.from("claim_code_config").select("enabled,expires_at,updated_at,code_hash").eq("id", 1).maybeSingle(),
+          db.from("players").select("player_id,nickname,status,created_at,last_active_at").order("created_at", { ascending: false }).limit(30),
+        ]);
+        return out({
+          stats: { players: players.count ?? 0, completedStages: completed.count ?? 0, challenges: challenges.length },
+          challenges,
+          claimCode: { enabled: !!config.data?.enabled, isSet: !!config.data?.code_hash, expiresAt: config.data?.expires_at ?? null, updatedAt: config.data?.updated_at ?? null },
+          players: recent.data ?? [],
+        });
+      }
+
+      if (route === "admin-claim-code" && req.method === "POST") {
+        const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        if (body.code !== undefined) {
+          const code = String(body.code);
+          if (code.length < 4 || code.length > 128) return out({ error: "code_must_be_4_to_128_chars" }, 400);
+          const salt = randomToken(16);
+          const encrypted = await encryptClaimCode(code);
+          patch.code_hash = await sha256(salt + ":" + code);
+          patch.salt = salt;
+          Object.assign(patch, encrypted);
+        }
+        if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
+        if (body.expiresAt !== undefined) {
+          const date = body.expiresAt ? new Date(body.expiresAt) : null;
+          if (date && Number.isNaN(date.getTime())) return out({ error: "invalid_expiry" }, 400);
+          patch.expires_at = date?.toISOString() ?? null;
+        }
+        const { error } = await db.from("claim_code_config").update(patch).eq("id", 1);
+        if (error) return out({ error: "claim_code_update_failed" }, 500);
+        await logAdmin("claim_code_updated", { changedCode: body.code !== undefined, enabled: body.enabled, expiresAt: body.expiresAt });
+        return out({ ok: true });
+      }
+
+      if (route === "admin-challenge" && req.method === "POST") {
+        const number = Number(body.number);
+        if (!Number.isInteger(number) || number < 1 || number > 15) return out({ error: "invalid_challenge_number" }, 400);
+        const { data: challenge } = await db.from("challenges").select("id").eq("challenge_number", number).maybeSingle();
+        if (!challenge) return out({ error: "challenge_not_found" }, 404);
+        const fields: Record<string, unknown> = {};
+        for (const key of ["title", "question", "category", "difficulty"]) {
+          if (typeof body[key] === "string") fields[key] = body[key].slice(0, key === "question" ? 5000 : 160);
+        }
+        if (Object.keys(fields).length) {
+          const { error } = await db.from("challenges").update(fields).eq("id", challenge.id);
+          if (error) return out({ error: "challenge_update_failed" }, 500);
+        }
+        const secretFields: Record<string, unknown> = {};
+        if (typeof body.answer === "string") secretFields.correct_answer = body.answer.slice(0, 200);
+        if (Array.isArray(body.acceptedAnswers)) secretFields.accepted_answers = body.acceptedAnswers.slice(0, 20).map((v: unknown) => String(v).slice(0, 200));
+        if (Array.isArray(body.hints)) secretFields.hints = body.hints.slice(0, 3).map((v: unknown) => String(v).slice(0, 500));
+        if (typeof body.explanation === "string") secretFields.explanation = body.explanation.slice(0, 2000);
+        if (Object.keys(secretFields).length) {
+          const { error } = await db.from("challenge_secrets").update(secretFields).eq("challenge_id", challenge.id);
+          if (error) return out({ error: "challenge_secret_update_failed" }, 500);
+        }
+        await logAdmin("challenge_updated", { number });
+        return out({ ok: true });
+      }
+
+      if (route === "admin-player-action" && req.method === "POST") {
+        const playerCode = String(body.playerId ?? "").trim().toUpperCase();
+        const action = String(body.action ?? "");
+        const { data: target } = await db.from("players").select("id,player_id,status").eq("player_id", playerCode).maybeSingle();
+        if (!target) return out({ error: "player_not_found" }, 404);
+        if (action === "ban" || action === "unban") {
+          const { error } = await db.from("players").update({ status: action === "ban" ? "banned" : "active" }).eq("id", target.id);
+          if (error) return out({ error: "player_update_failed" }, 500);
+        } else if (action === "reset") {
+          await Promise.all([
+            db.from("player_progress").delete().eq("player_id", target.id),
+            db.from("hint_usage").delete().eq("player_id", target.id),
+            db.from("answer_attempts").delete().eq("player_id", target.id),
+            db.from("secret_rewards").delete().eq("player_id", target.id),
+            db.from("player_sessions").delete().eq("player_id", target.id),
+          ]);
+        } else return out({ error: "invalid_action" }, 400);
+        await logAdmin("player_" + action, { playerId: target.player_id });
+        return out({ ok: true });
+      }
     }
-    await db.from("claim_code_config").update(patch).eq("id", 1);
-    // Log what changed, never the code itself.
-    await db.from("admin_logs").insert({ admin_id: admin.id, action: "claim_code_update",
-      metadata: { changedCode: body.code !== undefined, enabled: body.enabled, expiresAt: body.expiresAt } });
-    return out({ ok: true });
+
+    const player = await playerFrom(req);
+    if (!player) return out({ error: "unauthorized" }, 401);
+    const challenges = await allChallenges();
+    const done = await completedIds(player.id);
+    const doneNumbers = challenges.filter((challenge) => done.has(challenge.id)).map((challenge) => challenge.challenge_number);
+
+    if (route === "challenges" && req.method === "GET") {
+      const current = doneNumbers.length + 1;
+      return out({
+        player: { playerId: player.player_id, nickname: player.nickname },
+        completed: doneNumbers.length,
+        total: 15,
+        current,
+        challenges: challenges.filter((challenge) => challenge.challenge_number <= current)
+          .map(({ id: _id, ...challenge }) => challenge),
+      });
+    }
+
+    const number = Number(body.number);
+    const challenge = challenges.find((item) => item.challenge_number === number);
+    if (!challenge || !canAttempt(doneNumbers, number)) return out({ error: "challenge_locked" }, 403);
+
+    if (route === "submit" && req.method === "POST") {
+      const since = new Date(Date.now() - 60000).toISOString();
+      const { count } = await db.from("answer_attempts").select("id", { count: "exact", head: true })
+        .eq("player_id", player.id).gte("submitted_at", since);
+      if ((count ?? 0) >= 10) return out({ error: "rate_limited" }, 429);
+      const answer = String(body.answer ?? "").slice(0, 200);
+      const { data: secret } = await db.from("challenge_secrets")
+        .select("correct_answer,accepted_answers").eq("challenge_id", challenge.id).maybeSingle();
+      const correct = !!secret && answerMatches(answer, secret.correct_answer, secret.accepted_answers);
+      await db.from("answer_attempts").insert({ player_id: player.id, challenge_id: challenge.id, submitted_answer: answer, is_correct: correct });
+      const { data: progress } = await db.from("player_progress").select("id,attempts")
+        .eq("player_id", player.id).eq("challenge_id", challenge.id).maybeSingle();
+      await db.from("player_progress").upsert({
+        player_id: player.id, challenge_id: challenge.id, status: correct ? "completed" : "unlocked",
+        attempts: (progress?.attempts ?? 0) + 1, completed_at: correct ? new Date().toISOString() : null,
+      }, { onConflict: "player_id,challenge_id" });
+      return out({ correct, completed: doneNumbers.length + (correct ? 1 : 0), total: 15 });
+    }
+
+    if (route === "hint" && req.method === "POST") {
+      const { data: used } = await db.from("hint_usage").select("hint_level")
+        .eq("player_id", player.id).eq("challenge_id", challenge.id).order("hint_level");
+      const level = (used?.length ?? 0) + 1;
+      if (level > 3) return out({ error: "no_hints_left" }, 403);
+      const { error } = await db.from("hint_usage").insert({ player_id: player.id, challenge_id: challenge.id, hint_level: level });
+      if (error) return out({ error: "hint_already_used" }, 409);
+      const { data: secret } = await db.from("challenge_secrets").select("hints")
+        .eq("challenge_id", challenge.id).maybeSingle();
+      await db.from("player_progress").upsert({
+        player_id: player.id, challenge_id: challenge.id, status: "unlocked", hints_used: level,
+      }, { onConflict: "player_id,challenge_id", ignoreDuplicates: false });
+      return out({ hint: secret?.hints?.[level - 1] ?? "ลองสังเกตรายละเอียดอีกครั้ง", index: level, remaining: 3 - level });
+    }
+
+    return out({ error: "not_found" }, 404);
+  } catch (error) {
+    console.error("[SECRET35 API]", error);
+    return out({ error: "internal_error" }, 500);
   }
-
-  const player = await playerFrom(req);
-  if (!player) return out({ error: "unauthorized" }, 401);
-  const chs = await allChallenges();
-  const done = await completedIds(player.id);
-  const doneNums = chs.filter((c) => done.has(c.id)).map((c) => c.challenge_number);
-
-  if (route === "challenges") { // only unlocked ones are ever returned
-    const cur = doneNums.length + 1;
-    return out({
-      completed: doneNums.length, current: cur,
-      challenges: chs.filter((c) => c.challenge_number <= cur).map(({ id: _id, ...c }) => c),
-    });
-  }
-
-  const n = Number(body.number);
-  const ch = chs.find((c) => c.challenge_number === n);
-  if (!ch || !canAttempt(doneNums, n)) return out({ error: "locked" }, 403);
-
-  if (route === "submit") {
-    const since = new Date(Date.now() - 60_000).toISOString();
-    const { count } = await db.from("answer_attempts").select("id", { count: "exact", head: true })
-      .eq("player_id", player.id).gte("submitted_at", since);
-    if ((count ?? 0) >= 10) return out({ error: "rate_limited" }, 429);
-    const answer = String(body.answer ?? "").slice(0, 200);
-    const { data: s } = await db.from("challenge_secrets").select("correct_answer,accepted_answers")
-      .eq("challenge_id", ch.id).single();
-    const correct = !!s && answerMatches(answer, s.correct_answer, s.accepted_answers);
-    await db.from("answer_attempts").insert({ player_id: player.id, challenge_id: ch.id,
-      submitted_answer: answer, is_correct: correct });
-    if (correct) await db.from("player_progress").upsert(
-      { player_id: player.id, challenge_id: ch.id, status: "completed", completed_at: new Date().toISOString() },
-      { onConflict: "player_id,challenge_id" });
-    return out({ correct, completed: doneNums.length + (correct ? 1 : 0) });
-  }
-
-  if (route === "hint") {
-    const { data: used } = await db.from("hint_usage").select("hint_level")
-      .eq("player_id", player.id).eq("challenge_id", ch.id);
-    const level = (used?.length ?? 0) + 1;
-    if (level > 3) return out({ error: "no_hints_left" }, 403);
-    const { error } = await db.from("hint_usage").insert({ player_id: player.id, challenge_id: ch.id, hint_level: level });
-    if (error) return out({ error: "duplicate" }, 409); // unique index blocks double-spend
-    const { data: s } = await db.from("challenge_secrets").select("hints").eq("challenge_id", ch.id).single();
-    return out({ hint: s?.hints?.[level - 1] ?? null, index: level, remaining: 3 - level });
-  }
-  return out({ error: "not_found" }, 404);
 });
