@@ -291,22 +291,31 @@ Deno.serve(async (req: Request) => {
     if (!challenge || !canAttempt(doneNumbers, number)) return out({ error: "challenge_locked" }, 403);
 
     if (route === "submit" && req.method === "POST") {
-      const since = new Date(Date.now() - 60000).toISOString();
-      const { count } = await db.from("answer_attempts").select("id", { count: "exact", head: true })
-        .eq("player_id", player.id).gte("submitted_at", since);
-      if ((count ?? 0) >= 10) return out({ error: "rate_limited" }, 429);
-      const answer = String(body.answer ?? "").slice(0, 200);
-      const { data: secret } = await db.from("challenge_secrets")
+      const answer = String(body.answer ?? "").trim().slice(0, 200);
+      if (!answer) return out({ error: "answer_required" }, 400);
+      const { data: secret, error: secretError } = await db.from("challenge_secrets")
         .select("correct_answer,accepted_answers").eq("challenge_id", challenge.id).maybeSingle();
+      if (secretError) throw secretError;
       const correct = !!secret && answerMatches(answer, secret.correct_answer, secret.accepted_answers);
-      await db.from("answer_attempts").insert({ player_id: player.id, challenge_id: challenge.id, submitted_answer: answer, is_correct: correct });
-      const { data: progress } = await db.from("player_progress").select("id,attempts")
-        .eq("player_id", player.id).eq("challenge_id", challenge.id).maybeSingle();
-      await db.from("player_progress").upsert({
-        player_id: player.id, challenge_id: challenge.id, status: correct ? "completed" : "unlocked",
-        attempts: (progress?.attempts ?? 0) + 1, completed_at: correct ? new Date().toISOString() : null,
-      }, { onConflict: "player_id,challenge_id" });
-      return out({ correct, completed: doneNumbers.length + (correct ? 1 : 0), total: 15 });
+
+      // The database function serializes submissions per player and enforces
+      // the retry cooldown, rate limit, completed-stage lock and stage order.
+      const { data: submission, error: submissionError } = await db.rpc("secret35_submit_answer", {
+        p_player_id: player.id,
+        p_challenge_id: challenge.id,
+        p_challenge_number: number,
+        p_submitted_answer: answer,
+        p_is_correct: correct,
+      });
+      if (submissionError) throw submissionError;
+      if (submission?.error === "retry_cooldown") {
+        return out({ error: "retry_cooldown", retryAfterMs: submission.retry_after_ms ?? 2000 }, 429);
+      }
+      if (submission?.error === "rate_limited") return out({ error: "rate_limited" }, 429);
+      if (submission?.error === "challenge_locked") return out({ error: "challenge_locked" }, 403);
+      if (submission?.error === "already_completed") return out({ error: "already_completed" }, 409);
+      if (submission?.error) return out({ error: submission.error }, 400);
+      return out({ correct: !!submission?.correct, completed: submission?.completed ?? doneNumbers.length, total: 15 });
     }
 
     if (route === "hint" && req.method === "POST") {
