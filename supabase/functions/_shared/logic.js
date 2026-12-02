@@ -1,35 +1,30 @@
-// Pure helpers shared by the Edge Function and tests (runs in Deno and Node).
-export const norm = (s) =>
-  String(s ?? "").normalize("NFKC").toLowerCase().replace(/[\s\-_.,'"]/g, "").slice(0, 200);
+// Shared, dependency-free helpers for Deno Edge Functions and Node tests.
+export const norm = (value) => String(value ?? "").normalize("NFKC").toLocaleLowerCase("th")
+  .replace(/[\s\-_.,'"“”‘’!?():;，。ฯๆ]/gu, "").slice(0, 200);
 
-export async function sha256(text) {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+export async function sha256(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-// Compares against correct_answer + accepted_answers (service-role-only table).
-export const answerMatches = (answer, correct, accepted = []) => {
-  const a = norm(answer);
-  return a.length > 0 && [correct, ...(accepted ?? [])].some((x) => norm(x) === a);
+export const answerMatches = (answer, expected, accepted = []) => {
+  const candidate = norm(answer);
+  return candidate.length > 0 && [expected, ...(accepted ?? [])].some((item) => norm(item) === candidate);
 };
 
-// Public-facing Player ID, e.g. S35-K7M2QX9D (no look-alike characters).
 export function newPlayerCode() {
-  const abc = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-  const r = crypto.getRandomValues(new Uint8Array(8));
-  return "S35-" + [...r].map((b) => abc[b % abc.length]).join("");
+  const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return "S35-" + [...bytes].map((byte) => alphabet[byte % alphabet.length]).join("");
 }
 
 export function randomToken(bytes = 32) {
-  const a = crypto.getRandomValues(new Uint8Array(bytes));
-  return [...a].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return [...crypto.getRandomValues(new Uint8Array(bytes))]
+    .map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-// Strict sequential rule: a player may only act on completed+1.
-export const canAttempt = (completedNumbers, n) => {
-  const done = new Set(completedNumbers);
-  for (let i = 1; i <= done.size; i++) if (!done.has(i)) return false;
-  return n === done.size + 1 && n <= 15;
+export const canAttempt = (completedNumbers, number) => {
+  const completed = new Set(completedNumbers);
+  for (let i = 1; i <= completed.size; i++) if (!completed.has(i)) return false;
+  return number === completed.size + 1 && number <= 15;
 };
-
-export const claimCodeValid = (c) => typeof c === "string" && c.length >= 8 && c.length <= 64;
