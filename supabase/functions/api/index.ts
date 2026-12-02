@@ -21,9 +21,14 @@ const unb64 = (value: string) => Uint8Array.from(atob(value), (c) => c.charCodeA
 const b64url = (bytes: Uint8Array) => b64(bytes).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 const unb64url = (value: string) => unb64(value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - value.length % 4) % 4));
 
+async function setting(key: string) {
+  const { data } = await db.from("system_settings").select("value").eq("key", key).maybeSingle();
+  return data?.value ?? null;
+}
 async function hmacKey() {
-  const secret = Deno.env.get("ADMIN_JWT_SECRET") ?? "";
-  if (secret.length < 32) throw new Error("ADMIN_JWT_SECRET must contain at least 32 characters");
+  const config = await setting("secret35_admin_jwt_secret");
+  const secret = String(config?.secret ?? "");
+  if (secret.length < 32) throw new Error("Admin token secret is not configured");
   return crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
 }
 async function issueAdminToken() {
@@ -52,7 +57,8 @@ async function sameSecret(a: string, b: string) {
   return diff === 0;
 }
 async function claimAesKey() {
-  const secret = Deno.env.get("ADMIN_JWT_SECRET") ?? "";
+  const config = await setting("secret35_admin_jwt_secret");
+  const secret = String(config?.secret ?? "");
   const raw = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret + ":SECRET35:CLAIM-CODE:v1"));
   return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
@@ -104,10 +110,12 @@ Deno.serve(async (req: Request) => {
     if (route === "health") return out({ ok: true, service: "SECRET35 API" });
 
     if (route === "admin-login" && req.method === "POST") {
-      const expected = Deno.env.get("ADMIN_PASSWORD") ?? "";
-      if (expected.length < 12) return out({ error: "admin_not_configured" }, 503);
+      const config = await setting("secret35_admin_password");
       const password = String(body.password ?? "");
-      if (password.length > 256 || !(await sameSecret(password, expected))) return out({ error: "invalid_credentials" }, 401);
+      if (!config?.salt || !config?.hash || password.length > 256 ||
+          !(await sameSecret(await sha256(config.salt + ":" + password), config.hash))) {
+        return out({ error: "invalid_credentials" }, 401);
+      }
       return out({ token: await issueAdminToken(), expiresIn: 28800 });
     }
 
@@ -168,6 +176,24 @@ Deno.serve(async (req: Request) => {
           claimCode: { enabled: !!config.data?.enabled, isSet: !!config.data?.code_hash, expiresAt: config.data?.expires_at ?? null, updatedAt: config.data?.updated_at ?? null },
           players: recent.data ?? [],
         });
+      }
+
+      if (route === "admin-password" && req.method === "POST") {
+        const current = String(body.currentPassword ?? "");
+        const next = String(body.newPassword ?? "");
+        const config = await setting("secret35_admin_password");
+        if (!config?.salt || !(await sameSecret(await sha256(config.salt + ":" + current), config.hash))) {
+          return out({ error: "current_password_invalid" }, 401);
+        }
+        if (next.length < 12 || next.length > 256) return out({ error: "password_must_be_12_to_256_chars" }, 400);
+        const salt = randomToken(16);
+        const { error } = await db.from("system_settings").upsert({
+          key: "secret35_admin_password", value: { salt, hash: await sha256(salt + ":" + next) },
+          updated_at: new Date().toISOString(),
+        }, { onConflict: "key" });
+        if (error) return out({ error: "password_update_failed" }, 500);
+        await logAdmin("admin_password_changed");
+        return out({ ok: true });
       }
 
       if (route === "admin-claim-code" && req.method === "POST") {
