@@ -181,9 +181,11 @@ Deno.serve(async (req: Request) => {
         const current = String(body.currentPassword ?? "");
         const next = String(body.newPassword ?? "");
         const config = await setting("secret35_admin_password");
-        if (!config?.salt || !(await sameSecret(await sha256(config.salt + ":" + current), config.hash))) {
-          return out({ error: "current_password_invalid" }, 401);
-        }
+        const initialPassword = Deno.env.get("ADMIN_PASSWORD") ?? "";
+        const currentValid = config?.salt && config?.hash
+          ? await sameSecret(await sha256(config.salt + ":" + current), config.hash)
+          : initialPassword.length >= 12 && await sameSecret(current, initialPassword);
+        if (!currentValid) return out({ error: "current_password_invalid" }, 401);
         if (next.length < 12 || next.length > 256) return out({ error: "password_must_be_12_to_256_chars" }, 400);
         const salt = randomToken(16);
         const { error } = await db.from("system_settings").upsert({
