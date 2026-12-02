@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SECRET35</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Serif+Thai:wght@400;600&family=Sarabun:wght@300;400&display=swap">
+<style>
+:root{--bg:#08090B;--s1:#101216;--s2:#15181E;--line:#292B30;--tx:#EAE6DD;--mute:#92918B;--gold:#B99A5B;--wine:#672F36}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:300 17px/1.8 Sarabun,sans-serif;min-height:100vh}
+main{max-width:640px;margin:0 auto;padding:48px 20px}
+h1{font:600 clamp(2rem,8vw,3.2rem)/1.2 "Noto Serif Thai",serif;letter-spacing:.08em;margin:0 0 .3em;color:var(--gold)}
+.case{background:var(--s1);border:1px solid var(--line);border-left:3px solid var(--wine);padding:20px;margin:20px 0;animation:open .6s ease}
+.case h2{font:600 1.15rem "Noto Serif Thai",serif;margin:0 0 .5em}
+.case p{white-space:pre-wrap;margin:0 0 1em}
+input,button{font:inherit;padding:12px 14px;border:1px solid var(--line);background:var(--s2);color:var(--tx);border-radius:2px;max-width:100%}
+button{background:var(--wine);cursor:pointer;border-color:var(--wine)}
+button.ghost{background:none;color:var(--mute);border-color:var(--line)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+.msg{color:var(--mute);min-height:1.8em}
+@keyframes open{from{opacity:0;transform:translateY(6px)}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+</head>
+<body>
+<main>
+  <h1>SECRET35</h1>
+  <p class="msg" id="msg">แฟ้มคดีรอคุณอยู่ เริ่มสอบสวนเมื่อพร้อม</p>
+  <section id="start">
+    <input id="nick" maxlength="24" placeholder="นามแฝง (ไม่บังคับ)" aria-label="นามแฝง">
+    <button id="go">เปิดแฟ้มคดี</button>
+  </section>
+  <section id="game" hidden></section>
+</main>
+<script type="module">
+// Fill these two with your project values (the anon key is safe to expose; the service role key is not).
+const API = "https://YOUR-PROJECT-REF.supabase.co/functions/v1/api";
+const ANON = "YOUR_SUPABASE_ANON_KEY";
+const $ = (id) => document.getElementById(id);
+const say = (t) => ($("msg").textContent = t);
+const call = async (route, body) => {
+  const r = await fetch(`${API}/${route}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: ANON, Authorization: "Bearer " + ANON, "x-player-token": sessionStorage.s35 || "" },
+    body: JSON.stringify(body || {}),
+  });
+  return { ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) };
+};
+// The token only authenticates; progress lives on the server, so editing storage unlocks nothing.
+async function render() {
+  const { ok, data } = await call("challenges");
+  if (!ok) { $("start").hidden = false; $("game").hidden = true; return; }
+  $("start").hidden = true; $("game").hidden = false;
+  const g = $("game"); g.replaceChildren();
+  data.challenges.forEach((c) => {
+    const card = document.createElement("article"); card.className = "case";
+    const h = document.createElement("h2"); h.textContent = `${c.number}. ${c.title}`;
+    const p = document.createElement("p"); p.textContent = c.question; // textContent: no XSS
+    card.append(h, p);
+    if (c.number === data.current) {
+      const i = document.createElement("input"); i.placeholder = "คำตอบ"; i.maxLength = 200;
+      const b = document.createElement("button"); b.textContent = "ส่งคำตอบ";
+      const hb = document.createElement("button"); hb.className = "ghost"; hb.textContent = "ขอคำใบ้";
+      b.onclick = async () => {
+        b.disabled = true;
+        const r = await call("submit", { number: c.number, answer: i.value });
+        say(r.data.correct ? "ถูกต้อง ไปยังคดีถัดไป" : r.status === 429 ? "ส่งเร็วเกินไป รอสักครู่" : "ยังไม่ใช่ ลองสอบสวนต่อ");
+        r.data.correct ? render() : (b.disabled = false);
+      };
+      hb.onclick = async () => {
+        const r = await call("hint", { number: c.number });
+        say(r.ok ? `คำใบ้ ${r.data.index}/3: ${r.data.hint ?? ""}` : "ใช้คำใบ้ครบ 3 ครั้งแล้ว");
+      };
+      card.append(i, b, hb);
+    }
+    g.append(card);
+  });
+}
+$("go").onclick = async () => {
+  const r = await call("player-create", { nickname: $("nick").value });
+  if (!r.ok) return say("เปิดแฟ้มไม่สำเร็จ ลองใหม่อีกครั้ง");
+  sessionStorage.s35 = r.data.token; say(`Player ID: ${r.data.playerId}`); render();
+};
+render();
+</script>
+</body>
+</html>
