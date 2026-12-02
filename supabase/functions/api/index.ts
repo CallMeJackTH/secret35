@@ -81,10 +81,10 @@ async function playerFrom(req: Request) {
   await db.from("players").update({ last_active_at: new Date().toISOString() }).eq("id", player.id);
   return player;
 }
-type Challenge = { id: string; challenge_number: number; category: string; title: string; difficulty: string; question: string; options: { id: string; text: string }[] };
+type Challenge = { id: string; challenge_number: number; category: string; title: string; difficulty: string; question: string; options: { id: string; text: string }[]; evidence: Record<string, unknown> };
 async function allChallenges(): Promise<Challenge[]> {
   const { data, error } = await db.from("challenges")
-    .select("id,challenge_number,category,title,difficulty,question,options")
+    .select("id,challenge_number,category,title,difficulty,question,options,evidence")
     .eq("active", true).order("challenge_number");
   if (error) throw error;
   return (data ?? []) as Challenge[];
