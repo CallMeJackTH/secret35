@@ -308,7 +308,12 @@ Deno.serve(async (req: Request) => {
     if (!challenge || !canAttempt(doneNumbers, number)) return out({ error: "challenge_locked" }, 403);
 
     if (route === "submit" && req.method === "POST") {
-      const answer = String(body.answer ?? "").trim().slice(0, 200);
+      // Prefer the selected option ID, then resolve it server-side to the canonical option text.
+      // This prevents UI formatting or stale client text from causing a valid choice to be rejected.
+      const optionId = String(body.optionId ?? "").trim();
+      const selectedOption = optionId ? challenge.options.find((option) => option.id === optionId) : null;
+      if (optionId && !selectedOption) return out({ error: "invalid_option" }, 400);
+      const answer = String(selectedOption?.text ?? body.answer ?? "").trim().slice(0, 200);
       if (!answer) return out({ error: "answer_required" }, 400);
       const { data: secret, error: secretError } = await db.from("challenge_secrets")
         .select("correct_answer,accepted_answers").eq("challenge_id", challenge.id).maybeSingle();
