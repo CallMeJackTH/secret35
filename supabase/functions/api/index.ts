@@ -259,13 +259,14 @@ Deno.serve(async (req: Request) => {
             db.from("player_progress").delete().eq("player_id", target.id),
             db.from("hint_usage").delete().eq("player_id", target.id),
             db.from("answer_attempts").delete().eq("player_id", target.id),
+            db.from("bonus_attempts").delete().eq("player_id", target.id),
             db.from("secret_rewards").delete().eq("player_id", target.id),
             db.from("player_sessions").delete().eq("player_id", target.id),
           ]);
           if (deletions.some((result) => result.error)) return out({ error: "player_reset_failed" }, 500);
         } else if (action === "delete") {
           // Delete dependent records before deleting the player.
-          const dependentTables = ["player_progress", "hint_usage", "answer_attempts", "secret_rewards", "player_sessions"];
+          const dependentTables = ["player_progress", "hint_usage", "answer_attempts", "bonus_attempts", "secret_rewards", "player_sessions"];
           for (const table of dependentTables) {
             const { error } = await db.from(table).delete().eq("player_id", target.id);
             if (error) {
